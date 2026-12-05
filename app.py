@@ -3,6 +3,7 @@ import pandas as pd
 import numpy as np
 import joblib
 import torch
+import torch.nn as nn
 import matplotlib.pyplot as plt
 from transformers import AutoTokenizer, AutoModel
 
@@ -13,11 +14,22 @@ def load_models():
     tokenizer = AutoTokenizer.from_pretrained("xlm-roberta-base")
     xlm_model = AutoModel.from_pretrained("xlm-roberta-base")
     xlm_model.eval()
-    scaler = joblib.load("scaler.pkl")
-    clf = joblib.load("emotion_model.pkl")
-    return tokenizer, xlm_model, scaler, clf
 
-def predict_clips(df, tokenizer, xlm_model, scaler, clf, batch_size=16):
+    le = joblib.load("label_encoder.pkl")
+    num_classes = len(le.classes_)
+
+    clf = nn.Sequential(
+        nn.LayerNorm(768),
+        nn.Linear(768, 256),
+        nn.ReLU(),
+        nn.Dropout(0.3),
+        nn.Linear(256, num_classes)
+    )
+    clf.load_state_dict(torch.load("best_emotion_mlp.pt", map_location="cpu"))
+    clf.eval()
+    return tokenizer, xlm_model, clf, le
+
+def predict_clips(df, tokenizer, xlm_model, clf, le, batch_size=16):
     texts = df["transcript"].fillna("").astype(str).tolist()
     total = len(texts)
     all_embeddings = []
@@ -45,14 +57,15 @@ def predict_clips(df, tokenizer, xlm_model, scaler, clf, batch_size=16):
         progress_bar.progress(done / total, text=f"Processed {done}/{total} clips...")
 
     progress_bar.empty()
-    X = np.vstack(all_embeddings)
-    X_scaled = scaler.transform(X)
-    return clf.predict(X_scaled)
+    X = torch.tensor(np.vstack(all_embeddings), dtype=torch.float32)
+    with torch.no_grad():
+        pred_indices = clf(X).argmax(dim=1).numpy()
+    return le.inverse_transform(pred_indices)
 
 st.title("Podcast Episode Emotion Analyzer")
 st.write("Upload a transcribed podcast episode CSV (`start_s` and `transcript` required).")
 
-tokenizer, xlm_model, scaler, clf = load_models()
+tokenizer, xlm_model, clf, le = load_models()
 
 uploaded_file = st.file_uploader("Upload Episode CSV", type=["csv"])
 
@@ -63,7 +76,6 @@ if uploaded_file is not None:
         st.error(f"Error reading CSV file: {e}")
         st.stop()
 
-    # 1. Check Required Columns
     required_cols = {"start_s", "transcript"}
     missing_cols = required_cols - set(df.columns)
     if missing_cols:
@@ -71,13 +83,10 @@ if uploaded_file is not None:
         st.stop()
 
     df = df.sort_values("start_s").reset_index(drop=True)
-
-    # 2. Predict Emotions with Progress Bar
-    df["predicted_emotion"] = predict_clips(df, tokenizer, xlm_model, scaler, clf)
+    df["predicted_emotion"] = predict_clips(df, tokenizer, xlm_model, clf, le)
 
     st.success(f"Analysis complete for {len(df)} clips!")
 
-    # 3. Output Table + CSV Download
     st.subheader("1. Per-Clip Predicted Emotions")
     display_cols = [c for c in ["segment_id", "start_s", "end_s", "transcript", "predicted_emotion"] if c in df.columns]
     st.dataframe(df[display_cols], use_container_width=True)
@@ -90,11 +99,8 @@ if uploaded_file is not None:
         mime="text/csv"
     )
 
-    # 4. Graph: Emotion Share in Each 5-Minute Bin
     st.subheader("2. Emotion Trends Over Podcast (5-Minute Bins)")
     df["bin_5min"] = (df["start_s"] // 300).astype(int) * 5
-    df["bin_label"] = df["bin_5min"].apply(lambda m: f"{m}-{m+5}m")
-
     bin_counts = pd.crosstab(df["bin_5min"], df["predicted_emotion"], normalize="index") * 100
     bin_counts.index = [f"{m}-{m+5}m" for m in bin_counts.index]
 
@@ -108,7 +114,6 @@ if uploaded_file is not None:
     plt.tight_layout()
     st.pyplot(fig1)
 
-    # 5. Per-Clip Emotion Timeline
     st.subheader("3. Per-Clip Emotion Timeline")
     emotions = sorted(df["predicted_emotion"].unique())
     emo_to_idx = {e: idx for idx, e in enumerate(emotions)}
@@ -117,7 +122,7 @@ if uploaded_file is not None:
 
     fig2, ax2 = plt.subplots(figsize=(10, 3.5))
     ax2.step(df["time_min"], df["emo_idx"], where="post", alpha=0.4, color="gray")
-    scatter = ax2.scatter(df["time_min"], df["emo_idx"], c=df["emo_idx"], cmap="tab10", s=35, zorder=3)
+    ax2.scatter(df["time_min"], df["emo_idx"], c=df["emo_idx"], cmap="tab10", s=35, zorder=3)
     ax2.set_yticks(range(len(emotions)))
     ax2.set_yticklabels(emotions)
     ax2.set_xlabel("Time (Minutes)")
